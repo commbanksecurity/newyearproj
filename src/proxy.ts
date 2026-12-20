@@ -1,0 +1,243 @@
+import { type NextRequest, NextResponse } from "next/server";
+import { SUPPORTED_LOCALES } from "@/i18n/locales";
+import { REQUEST_PATHNAME_HEADER } from "@/i18n/routing";
+import { isLocaleCode, toCountryCode } from "@/lib/codes";
+import {
+  acceptsMarkdown,
+  MARKDOWN_PATH_HEADER,
+  MARKDOWN_VIA_HEADER,
+  type MarkdownVia,
+  markdownDestinationFor,
+} from "@/lib/markdown/negotiation";
+import { MARKDOWN_ROUTE_PREFIX } from "@/lib/markdown/rewrites";
+import { getAccessTokenCookieName } from "@/lib/spree/cookies";
+import { decodeJwtUserId, liveAccessToken } from "@/lib/spree/jwt";
+import { createSpreeMiddleware } from "@/lib/spree/middleware";
+import { isMissingStorefrontResource } from "@/lib/spree/missing-resource";
+import { getDefaultCountry, getDefaultLocale } from "@/lib/store";
+
+const spreeMiddleware = createSpreeMiddleware({
+  defaultCountry: getDefaultCountry(),
+  defaultLocale: getDefaultLocale(),
+  supportedLocales: SUPPORTED_LOCALES,
+});
+
+/**
+ * Matches no route, so Next.js answers with app/global-not-found.tsx and a
+ * real 404 status.
+ */
+const NOT_FOUND_REWRITE_PATH = "/_storefront-not-found";
+
+const STOREFRONT_PATH = /^\/([^/]+)\/([^/]+)(\/.+)$/;
+
+/**
+ * Marks a URL the proxy answered with the 404 page, scoped to that path. The
+ * 404 page's cart and session providers call Server Actions and refresh the
+ * router on that same URL; without the marker the record's own route answers
+ * them with a different page tree and the browser reloads into the 404 page
+ * again, in a loop.
+ */
+const MISSING_PAGE_COOKIE = "spree_missing_page";
+
+/**
+ * The marker's value: whose 404 it is. A product can be missing for a guest
+ * but visible to a signed-in customer (their catalogs), so a marker set for
+ * one session is not trusted for another. Guests keep the original "1".
+ */
+function missingPageMarker(token: string | undefined): string {
+  return token ? `customer:${decodeJwtUserId(token) ?? ""}` : "1";
+}
+
+/**
+ * Whether a marker was set for this session. A customer token without a
+ * `user_id` can't be told apart from another customer's, so it never matches
+ * and the record is checked again instead.
+ */
+function markerMatchesSession(
+  marker: string,
+  token: string | undefined,
+): boolean {
+  const expected = missingPageMarker(token);
+  return marker === expected && expected !== "customer:";
+}
+
+/**
+ * Status codes only matter for full page loads. Next.js strips its own router
+ * headers before the proxy runs, so in-app navigations, prefetches and Server
+ * Actions are told apart by the browser's Sec-Fetch-Dest instead. Crawlers
+ * and other clients that don't send it are treated as page loads.
+ */
+function isPageLoad(request: NextRequest): boolean {
+  const destination = request.headers.get("sec-fetch-dest");
+  return (
+    (request.method === "GET" || request.method === "HEAD") &&
+    (!destination || destination === "document")
+  );
+}
+
+function rewriteToNotFound(request: NextRequest): NextResponse {
+  // Forward the original URL so the 404 page renders in the visitor's country
+  // and language.
+  const requestHeaders = new Headers(request.headers);
+  requestHeaders.set(REQUEST_PATHNAME_HEADER, request.nextUrl.pathname);
+  return NextResponse.rewrite(new URL(NOT_FOUND_REWRITE_PATH, request.url), {
+    request: { headers: requestHeaders },
+  });
+}
+
+/**
+ * The request headers a Markdown handler reads to log how it was reached.
+ * Always set here, so a value the client sent cannot pass through.
+ */
+function markdownRequestHeaders(
+  request: NextRequest,
+  via: MarkdownVia,
+): Headers {
+  const requestHeaders = new Headers(request.headers);
+  requestHeaders.set(MARKDOWN_VIA_HEADER, via);
+  requestHeaders.set(MARKDOWN_PATH_HEADER, request.nextUrl.pathname);
+  return requestHeaders;
+}
+
+/**
+ * Markdown for a page URL whose Accept header asks for it: the handler that
+ * `MARKDOWN_REWRITES` routes the page's `.md` URL to. Null when the page has
+ * no Markdown version or the request wants HTML.
+ *
+ * The Markdown says `Vary: Accept`; Next.js keeps it and appends its own
+ * values. The HTML answer at the same URL cannot say so: the App Router page
+ * renderer replaces `Vary` after the proxy and `next.config` headers have
+ * run. That HTML is rendered per request (`private, no-store`) and the
+ * Markdown is `private` (see `markdownResponse`), so no shared cache stores
+ * either at this URL.
+ */
+function negotiateMarkdown(request: NextRequest): NextResponse | null {
+  const destination = markdownDestinationFor(request.nextUrl.pathname);
+  if (
+    !destination ||
+    (request.method !== "GET" && request.method !== "HEAD") ||
+    !acceptsMarkdown(request.headers.get("accept"))
+  ) {
+    return null;
+  }
+  // Keep the query, such as `?page=2` or `?q=`, which the listings read.
+  const target = new URL(destination, request.url);
+  target.search = request.nextUrl.search;
+  const response = NextResponse.rewrite(target, {
+    request: { headers: markdownRequestHeaders(request, "accept") },
+  });
+  response.headers.set("Vary", "Accept");
+  return response;
+}
+
+/**
+ * A `.md` URL. The router matches the extension of a MARKDOWN_REWRITES
+ * source in any case, so `.MD` reaches a Markdown handler too.
+ */
+const MARKDOWN_URL = /\.md$/i;
+
+export async function proxy(request: NextRequest): Promise<NextResponse> {
+  const { pathname } = request.nextUrl;
+
+  // A request straight to a Markdown handler did not come through a page or
+  // `.md` URL, so it carries no record of one, whatever the client sent.
+  // `.md` and negotiated requests reach these handlers by rewrite, which
+  // does not run the proxy again.
+  if (pathname.startsWith(`${MARKDOWN_ROUTE_PREFIX}/`)) {
+    const requestHeaders = new Headers(request.headers);
+    requestHeaders.delete(MARKDOWN_VIA_HEADER);
+    requestHeaders.delete(MARKDOWN_PATH_HEADER);
+    return NextResponse.next({ request: { headers: requestHeaders } });
+  }
+
+  // A `.md` URL continues to its `MARKDOWN_REWRITES` rewrite, which runs
+  // after the proxy, and skips country and locale routing: its handler
+  // checks both.
+  if (MARKDOWN_URL.test(pathname)) {
+    return NextResponse.next({
+      request: { headers: markdownRequestHeaders(request, "md-url") },
+    });
+  }
+
+  const response = spreeMiddleware(request);
+
+  // Redirects already decided the response; only a pass-through path is
+  // canonical /{country}/{locale}/... at this point.
+  if (response.status !== 200) return response;
+
+  return negotiateMarkdown(request) ?? pageResponse(request, response);
+}
+
+/** Country, language and missing-record routing for a storefront page. */
+async function pageResponse(
+  request: NextRequest,
+  response: NextResponse,
+): Promise<NextResponse> {
+  const { pathname } = request.nextUrl;
+  const match = pathname.match(STOREFRONT_PATH);
+  if (!match) return response;
+
+  // A signed-in customer can see products a guest can't (their catalogs), so
+  // the check asks as them, the same way the page will.
+  const token = liveAccessToken(
+    request.cookies.get(getAccessTokenCookieName())?.value,
+  );
+  const marker = request.cookies.get(MISSING_PAGE_COOKIE)?.value;
+  const markedMissing = marker !== undefined;
+  if (!isPageLoad(request)) {
+    if (!markedMissing) return response;
+    if (markerMatchesSession(marker, token)) return rewriteToNotFound(request);
+    // The session changed since the 404 (a sign-in, or an expired token
+    // refreshed on the 404 page): check the record again as this session
+    // rather than send the request to a route that may not exist for it.
+  }
+
+  const [, routeCountry, locale, path] = match;
+  const country = toCountryCode(routeCountry);
+  if (!country || !isLocaleCode(locale)) return response;
+  if (
+    await isMissingStorefrontResource(path, {
+      country,
+      locale,
+      ...(token ? { token } : undefined),
+    })
+  ) {
+    const notFound = rewriteToNotFound(request);
+    // Keep the country and language cookies the middleware set for this URL,
+    // which the 404 page's cart and session actions read.
+    for (const cookie of response.cookies.getAll()) {
+      notFound.cookies.set(cookie);
+    }
+    notFound.cookies.set(MISSING_PAGE_COOKIE, missingPageMarker(token), {
+      path: pathname,
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      maxAge: 60 * 60,
+    });
+    return notFound;
+  }
+
+  // The record exists again (or never went missing), so stop routing this
+  // URL's actions to the 404 page.
+  if (markedMissing) {
+    response.cookies.set(MISSING_PAGE_COOKIE, "", {
+      path: pathname,
+      maxAge: 0,
+    });
+  }
+  return response;
+}
+
+export const config = {
+  matcher: [
+    "/((?!api/|_next/static|_next/image|favicon.ico|.*\\..*$).*)",
+    // Every `.md` URL in any case, only to record how the agent reached it.
+    // No prefix is left out: MARKDOWN_REWRITES routes `.md` URLs under
+    // `/api/` and `/_next/` to the Markdown handlers too, which then 404.
+    "/(.*\\.[mM][dD])",
+    // Markdown handlers, only to drop a record of the above that a client
+    // sent itself. Must match MARKDOWN_ROUTE_PREFIX.
+    "/api/markdown/:path*",
+  ],
+};
